@@ -8,12 +8,13 @@ import Anthropic from "@anthropic-ai/sdk";
 import {
   FINDING_SYSTEM_PROMPT,
   PHOTO_FINDING_SYSTEM_PROMPT,
-  PHOTO_FINDING_USER_PROMPT,
+  buildPhotoFindingUserText,
   VISION_SYSTEM_PROMPT,
   buildFindingUserPrompt,
   buildVisionUserPrompt,
   parsePhotoFindings,
   type FindingPromptInput,
+  type PhotoFindingContext,
   type PhotoFindingsOutput,
   type VisionAnalysis,
 } from "./prompts";
@@ -150,9 +151,9 @@ export async function analyzeImageBytes(
 }
 
 // ---------------------------------------------------------------------------
-// One step: the model that writes the findings looks at the photo itself
-// (public /try demo). See PHOTO_FINDING_SYSTEM_PROMPT. Returns one draft per
-// distinct defect, or a single no_defect / unclear draft.
+// One step: the model that writes the findings looks at the photo itself.
+// /try calls this with no context. Capture passes a section tag, voice note,
+// and property background. Same prompt, gating, and temperature either way.
 //
 // `create` is the Anthropic messages call. Tests pass a fake so they can prove
 // the photo bytes are in the request without a live key.
@@ -169,6 +170,7 @@ export type PhotoModelCreate = (
 export async function draftFindingsFromImage(
   buf: Buffer,
   create: PhotoModelCreate = (params) => client().messages.create(params),
+  context?: PhotoFindingContext,
 ): Promise<PhotoFindingsOutput> {
   const mediaType = sniffMediaType(buf);
   if (!mediaType) throw new UnsupportedImageError(unsupportedImageMessage(buf));
@@ -184,7 +186,7 @@ export async function draftFindingsFromImage(
         role: "user",
         content: [
           { type: "image", source: { type: "base64", media_type: mediaType, data: buf.toString("base64") } },
-          { type: "text", text: PHOTO_FINDING_USER_PROMPT },
+          { type: "text", text: buildPhotoFindingUserText(context) },
         ],
       },
     ],
@@ -200,9 +202,9 @@ export async function draftFindingsFromImage(
 }
 
 // ---------------------------------------------------------------------------
-// Finding generation from vision + transcript. Capture still uses this: the
-// drafting model does not see the photo. One photo can show several distinct
-// defects, so this returns a list (see lib/ai/multi-defect.ts).
+// Text-only finding generation from a vision JSON summary. The benchmark still
+// uses this. Capture does not: it calls draftFindingsFromImage so the writer
+// sees the photo.
 // ---------------------------------------------------------------------------
 export async function draftFindings(input: FindingPromptInput): Promise<DraftedFinding[]> {
   const reply = await client().messages.create({

@@ -1,12 +1,16 @@
 // POST /api/ai/process-photo
 // Body: { photo_id: string }
 //
-// Runs the full per-photo AI pipeline:
-//   1. Vision analysis (Claude Haiku) -> photos.ai_analysis
-//   2. Load any voice transcript already attached to the photo
-//   3. Finding drafts (Claude Sonnet) -> insert into findings, one row per
-//      distinct defect in the photo, each in its own section, all pointing at
-//      this photo (see lib/ai/multi-defect.ts)
+// Runs the per-photo AI pipeline:
+//   1. Load any voice transcript already attached to the photo
+//   2. One drafting call that sees the photo itself (same prompt, confidence
+//      gating, no-defect / unclear, and temperature 0 as /try). A section tag
+//      and the voice note are added when the inspector provided them.
+//   3. Insert one finding row per distinct defect, each in its own section,
+//      all pointing at this photo (see lib/ai/multi-defect.ts)
+//
+// photos.ai_analysis is filled from that same reply so Auto section filing
+// still has a section and a subject. Haiku no longer writes the finding.
 //
 // Idempotent: if vision already ran we reuse it; if findings already exist
 // for the photo we return them instead of creating duplicates.
@@ -26,7 +30,8 @@ import { lockError } from "@/lib/inspection/lock";
 import { findOrCreateSection } from "@/lib/inspection/sections-db";
 import { z } from "zod";
 import { createClient } from "@/lib/supabase/server";
-import { analyzePhoto, draftFindings, UnsupportedImageError } from "@/lib/ai/anthropic";
+import { draftFindingsFromImage, UnsupportedImageError } from "@/lib/ai/anthropic";
+import { photoFindingsToDrafts, visionFromPhotoFindings } from "@/lib/ai/capture-draft";
 import { sameDefect, severityRank, type DraftedFinding } from "@/lib/ai/multi-defect";
 import {
   isFindingDismissed,
@@ -83,9 +88,6 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "report locked", message: locked }, { status: 409 });
   }
 
-  // ---------------------------------------------------------------------
-  // Stage 1: vision analysis (or reuse if already cached on the row)
-  // ---------------------------------------------------------------------
   const dismissed = isFindingDismissed(photo.ai_analysis);
   if (dismissed && !regenerate) {
     return NextResponse.json({
@@ -95,13 +97,11 @@ export async function POST(req: NextRequest) {
     });
   }
 
-  // Cached vision result, minus our own bookkeeping flag. A row holding only
-  // the flag (no real analysis) is treated as not analysed yet.
   const cached = photo.ai_analysis ? withDismissed(photo.ai_analysis, false) : null;
   let visionAnalysis: VisionAnalysis | null =
     cached && "primary_subject" in cached ? (cached as unknown as VisionAnalysis) : null;
 
-  // Look up section type for hint
+  // Look up section type for the hint. Auto (no section) leaves this unset.
   let sectionType: SectionType | undefined;
   if (photo.section_id) {
     const { data: sect } = await supabase
@@ -110,52 +110,6 @@ export async function POST(req: NextRequest) {
       .eq("id", photo.section_id)
       .maybeSingle();
     if (sect) sectionType = (sect as InspectionSection).section_type;
-  }
-
-  if (!visionAnalysis) {
-    const { data: signed, error: signErr } = await supabase.storage
-      .from("inspection-media")
-      .createSignedUrl(photo.storage_path, 60 * 5);
-    if (signErr || !signed?.signedUrl) {
-      return NextResponse.json(
-        { error: "could not sign storage url" },
-        { status: 500 },
-      );
-    }
-
-    try {
-      visionAnalysis = await analyzePhoto(signed.signedUrl, sectionType);
-    } catch (err) {
-      console.error("[vision] failed:", err);
-      // UnsupportedImageError carries a message written for the inspector
-      // (e.g. "this is a HEIC"). Anything else is an infrastructure problem
-      // they can retry, so we keep the internals out of the UI.
-      const userMessage =
-        err instanceof UnsupportedImageError
-          ? err.message
-          : "Couldn't analyze this photo. Tap retry — if it keeps failing, the photo may be corrupted.";
-      return NextResponse.json(
-        { error: "vision analysis failed", message: userMessage, detail: msg(err) },
-        { status: 502 },
-      );
-    }
-
-    await supabase.from("photos").update({ ai_analysis: visionAnalysis }).eq("id", photo.id);
-  }
-
-  // ---------------------------------------------------------------------
-  // File an "Auto" photo into the section the vision model recognised.
-  // ---------------------------------------------------------------------
-  let sectionId = photo.section_id;
-  if (!sectionId && visionAnalysis) {
-    const detected = resolveSectionType(visionAnalysis.section);
-    if (detected) {
-      sectionId = await findOrCreateSection(supabase, photo.inspection_id, detected);
-      if (sectionId) {
-        sectionType = detected;
-        await supabase.from("photos").update({ section_id: sectionId }).eq("id", photo.id);
-      }
-    }
   }
 
   // ---------------------------------------------------------------------
@@ -173,14 +127,14 @@ export async function POST(req: NextRequest) {
   const existing = (existingRows ?? []) as unknown as ExistingFinding[];
 
   if (existing.length && !regenerate) {
-    return NextResponse.json(reply(visionAnalysis, existing, sectionId, { reused: true }));
+    return NextResponse.json(reply(visionAnalysis, existing, photo.section_id, { reused: true }));
   }
   const kept = existing.filter((f) => f.inspector_edited || f.is_approved);
   const replaceable = existing.filter((f) => !f.inspector_edited && !f.is_approved);
   if (existing.length && regenerate && !replaceable.length) {
     // Inspector already touched every finding on this photo — don't blow them away.
     return NextResponse.json(
-      reply(visionAnalysis, existing, sectionId, { reused: true, regenerate_skipped: true }),
+      reply(visionAnalysis, existing, photo.section_id, { reused: true, regenerate_skipped: true }),
     );
   }
   // Old drafts are only removed once their replacements are written below,
@@ -216,33 +170,72 @@ export async function POST(req: NextRequest) {
     : undefined;
 
   // ---------------------------------------------------------------------
-  // Stage 3: finding draft
+  // Draft from the photo itself. The bytes go to the same model /try uses.
   // ---------------------------------------------------------------------
-  if (!visionAnalysis) {
-    return NextResponse.json({ error: "no vision analysis available" }, { status: 500 });
+  const { data: signed, error: signErr } = await supabase.storage
+    .from("inspection-media")
+    .createSignedUrl(photo.storage_path, 60 * 5);
+  if (signErr || !signed?.signedUrl) {
+    return NextResponse.json({ error: "could not sign storage url" }, { status: 500 });
   }
 
-  const photoSection: SectionType =
-    sectionType ?? resolveSectionType(visionAnalysis.section) ?? "interior";
-  let drafts: DraftedFinding[];
+  let imageBytes: Buffer;
   try {
-    drafts = await draftFindings({
-      section: photoSection,
-      vision_analysis: visionAnalysis,
-      transcript,
-      property_context,
-    });
+    const imageRes = await fetch(signed.signedUrl);
+    if (!imageRes.ok) throw new Error(`fetch image failed: ${imageRes.status}`);
+    imageBytes = Buffer.from(await imageRes.arrayBuffer());
   } catch (err) {
-    console.error("[draft] failed:", err);
+    console.error("[capture] could not read photo:", err);
     return NextResponse.json(
       {
-        error: "finding draft failed",
-        message: "Read the photo fine, but drafting the finding failed. Tap retry.",
+        error: "could not read photo",
+        message: "Couldn't read this photo. Tap retry.",
         detail: msg(err),
       },
       { status: 502 },
     );
   }
+
+  let drafts: DraftedFinding[];
+  try {
+    const parsed = await draftFindingsFromImage(imageBytes, undefined, {
+      sectionHint: sectionType,
+      transcript,
+      property_context,
+    });
+    const photoSection: SectionType =
+      sectionType ?? resolveSectionType(parsed.findings[0]?.section) ?? "interior";
+    visionAnalysis = visionFromPhotoFindings(parsed, photoSection);
+    drafts = photoFindingsToDrafts(parsed, photoSection);
+  } catch (err) {
+    console.error("[draft] failed:", err);
+    const userMessage =
+      err instanceof UnsupportedImageError
+        ? err.message
+        : "Couldn't draft this photo. Tap retry — if it keeps failing, the photo may be corrupted.";
+    return NextResponse.json(
+      { error: "finding draft failed", message: userMessage, detail: msg(err) },
+      { status: 502 },
+    );
+  }
+
+  await supabase.from("photos").update({ ai_analysis: visionAnalysis }).eq("id", photo.id);
+
+  // File an "Auto" photo into the section the photo-grounded draft recognised.
+  let sectionId = photo.section_id;
+  if (!sectionId && visionAnalysis) {
+    const detected = resolveSectionType(visionAnalysis.section);
+    if (detected) {
+      sectionId = await findOrCreateSection(supabase, photo.inspection_id, detected);
+      if (sectionId) {
+        sectionType = detected;
+        await supabase.from("photos").update({ section_id: sectionId }).eq("id", photo.id);
+      }
+    }
+  }
+
+  const photoSection: SectionType =
+    sectionType ?? resolveSectionType(visionAnalysis.section) ?? "interior";
 
   if (!existing.length) {
     // Two requests can race for the same photo (capture reopened while a draft
