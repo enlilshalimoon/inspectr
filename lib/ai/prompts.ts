@@ -229,6 +229,40 @@ Respond with ONLY the JSON object. No prose before or after.`;
 export const PHOTO_FINDING_USER_PROMPT =
   "Draft findings for this inspection photo. No section hint and no voice note. Report a defect only when you can point at a discrete failure (a break, tear, hole, exposed substrate, corrosion product, or a component that has plainly failed). Shade, shadow, texture, and color variation are not defects. If the surface looks intact, return no_defect. If you cannot tell, return unclear. Do not fill a list with possible defects. Each defect needs its own evidence sentence. Soil or mulch against wood siding is an exterior finding, not grounds.";
 
+// Capture adds a section tag, a voice note, and property background. With none
+// of those set, the user text is the same string /try sends.
+export type PhotoFindingContext = {
+  sectionHint?: SectionType;
+  transcript?: string;
+  property_context?: FindingPromptInput["property_context"];
+};
+
+export function buildPhotoFindingUserText(context?: PhotoFindingContext): string {
+  const transcript = context?.transcript?.trim() ?? "";
+  const hint = context?.sectionHint;
+  const ctx = context?.property_context;
+  const ctxLine = ctx
+    ? [ctx.year_built && `built ${ctx.year_built}`, ctx.sqft && `${ctx.sqft} sqft`, ctx.property_type]
+        .filter(Boolean)
+        .join(", ")
+    : "";
+  if (!hint && !transcript && !ctxLine) return PHOTO_FINDING_USER_PROMPT;
+  return [
+    "Draft findings for this inspection photo. The photo is the evidence. Report a defect only when you can point at a discrete failure (a break, tear, hole, exposed substrate, corrosion product, or a component that has plainly failed). Shade, shadow, texture, and color variation are not defects. If the surface looks intact, return no_defect. If you cannot tell, return unclear. Do not fill a list with possible defects. Each defect needs its own evidence sentence. Soil or mulch against wood siding is an exterior finding, not grounds.",
+    hint
+      ? `The inspector tagged this photo as "${hint}". Use that section unless the photo clearly shows a different system.`
+      : "No section tag was set. Choose the section from what is visible.",
+    transcript
+      ? `Inspector voice note, which wins when it conflicts with a guess from the photo. If they say the condition is fine or has been mitigated, set result to no_defect and severity to info. If they name the issues, draft those. If they say it is one issue, return one finding. Strip any dollar amounts. Voice note: ${transcript}`
+      : "No voice note was recorded.",
+    ctxLine
+      ? `Property background only. Do not state these facts unless they are visible in the photo: ${ctxLine}.`
+      : "",
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
 const SEVERITIES: readonly Severity[] = ["info", "monitor", "minor_repair", "major_repair", "safety_hazard"];
 const RESULTS: readonly PhotoFindingResult[] = ["defect", "no_defect", "unclear"];
 
