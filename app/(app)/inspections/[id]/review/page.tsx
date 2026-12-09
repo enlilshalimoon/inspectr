@@ -15,6 +15,7 @@ import { loadFindingsForForm, loadReportForm } from "@/lib/trec/load";
 import { SectionStatusControl } from "./section-status";
 import { readSectionStatus, sectionsNeedingStatus } from "@/lib/inspection/system-status";
 import { STANDARD_SECTIONS } from "@/lib/supabase/sections";
+import { StripPhoto } from "./review-photo";
 
 type Props = { params: Promise<{ id: string }> };
 
@@ -72,28 +73,11 @@ export default async function ReviewPage({ params }: Props) {
       ? itemsMissingStatus(resolveItems(trecForm, trecFindings)).length
       : 0;
 
-  // Sign URLs for photos (private bucket)
-  const paths = (photoRows ?? []).map((p) => p.storage_path as string);
-  const signed = new Map<string, string>();
-  if (paths.length) {
-    const { data: urls } = await supabase.storage
-      .from("inspection-media")
-      .createSignedUrls(paths, 60 * 60);
-    for (const u of urls ?? []) {
-      if (u.signedUrl && u.path) signed.set(u.path, u.signedUrl);
-    }
-  }
-
   const findingsBySection = new Map<string | null, Finding[]>();
   for (const f of findings ?? []) {
     const k = (f.section_id as string | null) ?? null;
     if (!findingsBySection.has(k)) findingsBySection.set(k, []);
     findingsBySection.get(k)!.push(f as Finding);
-  }
-
-  const photoUrlById = new Map<string, string | null>();
-  for (const p of photoRows ?? []) {
-    photoUrlById.set(p.id as string, signed.get(p.storage_path as string) ?? null);
   }
 
   // One photo can carry several findings (one per defect). Each card lists the
@@ -116,8 +100,7 @@ export default async function ReviewPage({ params }: Props) {
     if (photosWithFinding.has(p.id as string)) continue;
     const k = (p.section_id as string | null) ?? null;
     if (!photosBySection.has(k)) photosBySection.set(k, []);
-    const url = signed.get(p.storage_path as string) ?? null;
-    photosBySection.get(k)!.push({ ...(p as unknown as Photo), url });
+    photosBySection.get(k)!.push({ ...(p as unknown as Photo), url: null });
   }
 
   const approvedCount = (findings ?? []).filter((f) => f.is_approved).length;
@@ -319,15 +302,7 @@ export default async function ReviewPage({ params }: Props) {
                 </p>
                 <div className="grid grid-cols-4 sm:grid-cols-8 gap-2">
                   {sectionPhotos.map((p) => (
-                    <div
-                      key={p.id}
-                      className="aspect-square overflow-hidden rounded-lg bg-slate-100 border border-slate-200"
-                    >
-                      {p.url ? (
-                        // eslint-disable-next-line @next/next/no-img-element
-                        <img src={p.url} alt="" className="h-full w-full object-cover" />
-                      ) : null}
-                    </div>
+                    <StripPhoto key={p.id} photoId={p.id} />
                   ))}
                 </div>
                 </div>
@@ -341,7 +316,7 @@ export default async function ReviewPage({ params }: Props) {
                       finding={finding}
                       inspectionId={id}
                       userId={user.id}
-                      photoUrl={finding.photo_id ? photoUrlById.get(finding.photo_id) : null}
+                      photoId={finding.photo_id}
                       sectionType={s.section_type as SectionType}
                       siblings={finding.photo_id ? siblingsOf(finding) : []}
                     />
