@@ -8,6 +8,7 @@ import { labelForSection } from "@/lib/supabase/sections";
 import type { SectionType } from "@/lib/supabase/types";
 import type { Severity } from "@/lib/supabase/types";
 import { isFindingDismissed } from "@/lib/inspection/photos";
+import { signStoragePaths } from "@/lib/inspection/sign-storage";
 import { CaptureClient, type CapturePhoto, type SectionOption } from "./capture-client";
 
 type Props = { params: Promise<{ id: string }> };
@@ -71,17 +72,9 @@ export default async function CapturePage({ params }: Props) {
     label: labelForSection(s.section_type as SectionType),
   }));
 
-  // Sign URLs for existing photos (1h validity is fine for a capture session).
+  // Sign URLs in batches. A single failed request must not blank every tile.
   const paths = (photoRows ?? []).map((p) => p.storage_path as string);
-  const signed: Record<string, string> = {};
-  if (paths.length) {
-    const { data: urls } = await supabase.storage
-      .from("inspection-media")
-      .createSignedUrls(paths, 60 * 60);
-    for (const u of urls ?? []) {
-      if (u.signedUrl && u.path) signed[u.path] = u.signedUrl;
-    }
-  }
+  const signed = await signStoragePaths(supabase.storage.from("inspection-media"), paths, 60 * 60);
 
   type RowWithFindings = {
     id: string;
@@ -100,7 +93,7 @@ export default async function CapturePage({ params }: Props) {
       id: p.id,
       section_id: p.section_id ?? null,
       storage_path: p.storage_path,
-      url: signed[p.storage_path] ?? null,
+      url: signed.get(p.storage_path) ?? null,
       status: "uploaded" as const,
       ai_status: finding
         ? ("drafted" as const)

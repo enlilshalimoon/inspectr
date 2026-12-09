@@ -27,6 +27,7 @@ import {
   updateFinding,
   type ActionResult,
 } from "./actions";
+import { FindingPhoto } from "./review-photo";
 
 const SEVERITIES: Severity[] = [
   "info",
@@ -49,8 +50,8 @@ type Props = {
   finding: Finding;
   inspectionId: string;
   userId: string;
-  // Signed URL of the photo this finding was drafted from.
-  photoUrl?: string | null;
+  // Photo this finding was drafted from. The card loads it from /api/photos.
+  photoId?: string | null;
   // Section the finding is filed under; editing can move it.
   sectionType: SectionType;
   // Other findings drafted from the same photo (one photo, several defects).
@@ -61,7 +62,7 @@ export function EditableFindingCard({
   finding,
   inspectionId,
   userId,
-  photoUrl,
+  photoId,
   sectionType,
   siblings = [],
 }: Props) {
@@ -365,16 +366,7 @@ export function EditableFindingCard({
 
         {/* The photo the draft was written from, so it can be checked against
             the text before approving. Tap to open full size. */}
-        {photoUrl && (
-          <a href={photoUrl} target="_blank" rel="noopener noreferrer" className="block">
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={photoUrl}
-              alt={`Photo for: ${finding.title}`}
-              className="w-full sm:w-64 max-h-64 object-cover rounded-lg border border-slate-200 bg-slate-100"
-            />
-          </a>
-        )}
+        <FindingPhoto photoId={photoId} title={finding.title} />
 
         {/* Title */}
         {editing ? (
